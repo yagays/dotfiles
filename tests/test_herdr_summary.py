@@ -70,13 +70,93 @@ class SummaryTests(unittest.TestCase):
         report.assert_not_called()
         generate.assert_not_called()
 
-    def test_session_lifecycle_clears_without_llm_calls(self):
-        with patch.object(summary, "report") as report, patch.object(summary, "generate_title") as generate:
-            self.invoke({"hook_event_name": "SessionStart", "source": "startup"})
-            self.invoke({"hook_event_name": "SessionEnd"})
-            self.invoke({"hook_event_name": "SessionStart", "source": "compact"})
-        self.assertEqual(report.call_count, 2)
-        generate.assert_not_called()
+    def test_session_end_leaves_even_a_replacement_sessions_summary_untouched(self):
+        for backend in ("codex", "claude"):
+            with self.subTest(backend=backend), patch.object(summary, "report") as report, patch.object(summary, "generate_title") as generate:
+                self.invoke(
+                    {"hook_event_name": "SessionEnd", "session_id": "old", "reason": "other"},
+                    backend=backend, tokens={"summary": "現在の要約", summary.SESSION_TOKEN: f"{backend}:new"},
+                )
+            report.assert_not_called()
+            generate.assert_not_called()
+
+    def test_session_start_preserves_the_same_task_and_clears_new_sessions(self):
+        cases = [
+            # source, previous session, current session, keep title
+            ("resume", "same", "same", True),
+            ("compact", "same", "same", True),
+            ("compact", "old", "new", True),
+            ("startup", "same", "same", True),
+            ("resume", None, "same", True),  # Upgrade from the old hook.
+            (None, None, "same", True),
+            ("resume", "old", "new", False),
+            ("startup", "old", "new", False),
+            ("startup", None, "new", False),
+            ("clear", "same", "same", False),
+            ("fork", "old", "new", False),
+            ("fork", None, "new", False),
+        ]
+        for backend in ("codex", "claude"):
+            for source, previous, current, keep in cases:
+                with self.subTest(backend=backend, source=source, previous=previous, current=current), patch.object(summary, "report") as report, patch.object(summary, "generate_title") as generate:
+                    tokens = {"summary": "前の作業要約"}
+                    if previous:
+                        tokens[summary.SESSION_TOKEN] = f"{backend}:{previous}"
+                    self.invoke(
+                        {"hook_event_name": "SessionStart", "source": source, "session_id": current},
+                        backend=backend, tokens=tokens,
+                    )
+                if keep and previous == current:
+                    report.assert_not_called()
+                else:
+                    report.assert_called_once()
+                    self.assertEqual(report.call_args.args[2], "前の作業要約" if keep else None)
+                    self.assertEqual(report.call_args.kwargs["session_key"], f"{backend}:{current}")
+                generate.assert_not_called()
+
+    def test_compaction_does_not_supersede_an_in_flight_prompt_summary(self):
+        tokens = {"summary": "前の作業要約", summary.SESSION_TOKEN: "codex:same"}
+
+        def generate(*args):
+            self.invoke(
+                {"hook_event_name": "SessionStart", "source": "compact", "session_id": "same"},
+                tokens=tokens,
+            )
+            return "新しい作業要約"
+
+        with patch.object(summary, "report") as report, patch.object(summary, "generate_title", side_effect=generate):
+            self.invoke(
+                {"hook_event_name": "UserPromptSubmit", "session_id": "same", "prompt": "作業を続けて"},
+                tokens=tokens,
+            )
+        reserve, update = report.call_args_list
+        self.assertEqual(reserve.args[2], "前の作業要約")
+        self.assertEqual(update.args, ("w1:p2", reserve.args[1] + 1, "新しい作業要約"))
+        self.assertEqual(update.kwargs["session_key"], "codex:same")
+
+    def test_prompt_clears_another_sessions_title_even_if_generation_fails(self):
+        # SessionStart can fail to identify a daemon-hosted pane; the first
+        # prompt still must not retain the previous session's title on failure.
+        for owner in ("codex:old", "claude:new"):
+            with self.subTest(owner=owner), patch.object(summary, "report") as report, patch.object(summary, "generate_title", side_effect=subprocess.TimeoutExpired("codex", 45)), patch.object(sys, "stderr", io.StringIO()):
+                self.invoke(
+                    {"hook_event_name": "UserPromptSubmit", "session_id": "new", "prompt": "次の作業"},
+                    tokens={"summary": "別の作業要約", summary.SESSION_TOKEN: owner},
+                )
+            report.assert_called_once()
+            self.assertIsNone(report.call_args.args[2])
+            self.assertEqual(report.call_args.kwargs["session_key"], "codex:new")
+
+    def test_reports_keep_session_identity_with_the_title_and_blank_rows(self):
+        for title in (None, "作業要約"):
+            with self.subTest(title=title), patch.object(subprocess, "run") as run:
+                summary.report("w1:p2", 123, title, session_key="codex:session-1")
+            command = run.call_args.args[0]
+            tokens = dict(command[i + 1].split("=", 1) for i, arg in enumerate(command) if arg == "--token")
+            self.assertEqual(tokens[summary.SESSION_TOKEN], "codex:session-1")
+            self.assertEqual(tokens["summary_line1"], title or summary.BLANK_LINE)
+            self.assertEqual(tokens["summary_line2"], summary.BLANK_LINE)
+            self.assertNotIn("--ttl-ms", command)
 
     def test_failures_do_not_block_the_agent(self):
         for error in (FileNotFoundError(), subprocess.TimeoutExpired("codex", 45), subprocess.CalledProcessError(1, "codex")):

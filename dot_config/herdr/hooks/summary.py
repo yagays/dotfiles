@@ -14,6 +14,7 @@ import unicodedata
 
 
 SOURCE = "dotfiles:summary"
+SESSION_TOKEN = "summary_session"
 # Herdr trims whitespace and drops empty rows. Braille blank is a blank glyph
 # that survives normalization, keeping both configured summary rows visible.
 BLANK_LINE = "\u2800"
@@ -276,7 +277,7 @@ def generate_title(payload, backend):
         return normalize_title(output.read_text())
 
 
-def report(pane_id, sequence, title=None):
+def report(pane_id, sequence, title=None, session_key=None):
     command = [
         os.environ.get("HERDR_BIN_PATH") or "herdr", "pane", "report-metadata", pane_id,
         "--source", SOURCE, "--seq", str(sequence),
@@ -286,6 +287,10 @@ def report(pane_id, sequence, title=None):
         command += ["--token", "summary=" + title]
     else:
         command += ["--clear-token", "summary"]
+    if session_key:
+        command += ["--token", SESSION_TOKEN + "=" + session_key]
+    else:
+        command += ["--clear-token", SESSION_TOKEN]
     # Keep the row tokens until the pane closes; expiry would collapse the rows.
     command += [
         "--token", "summary_line1=" + (first or BLANK_LINE),
@@ -310,26 +315,46 @@ def main():
         event = payload.get("hook_event_name")
         if event not in ("SessionStart", "UserPromptSubmit", "SessionEnd"):
             return 0
-        # Compaction is the same task; retain its current title.
-        if event == "SessionStart" and payload.get("source") == "compact":
+        # Daemon updates and idle cleanup can end a session while its pane
+        # remains open. Even a late SessionEnd must not clear another session.
+        if event == "SessionEnd":
+            log_event("preserved", reason="session_end")
             return 0
         if event == "UserPromptSubmit" and not (isinstance(payload.get("prompt"), str) and payload["prompt"].strip()):
             return 0
         pane_id = resolve_pane_id(payload, sys.argv[1])
         sequence = time.time_ns()
+        pane = herdr_json("pane", "get", pane_id)["pane"]
+        tokens = pane.get("tokens", {})
+        previous = tokens.get("summary")
+        session_id = payload.get("session_id")
+        session_key = f"{sys.argv[1]}:{session_id}" if session_id else None
+        owner = tokens.get(SESSION_TOKEN)
+        changed_session = bool(session_key and owner and session_key != owner)
+        if event == "SessionStart":
+            source = payload.get("source")
+            if source == "compact":
+                changed_session = False  # Compaction continues the same task.
+            elif source == "clear" or (source in ("startup", "fork") and not (session_key and session_key == owner)):
+                changed_session = True
+            if not changed_session and session_key and session_key == owner:
+                # Do not advance the sequence past an in-flight prompt summary.
+                log_event("preserved", pane_id=pane_id)
+                return 0
+        if changed_session:
+            previous = None
         if event == "UserPromptSubmit":
-            pane = herdr_json("pane", "get", pane_id)["pane"]
-            previous = pane.get("tokens", {}).get("summary")
             # Reserve this sequence while retaining the previous title. Older
             # completions cannot win, and a slow or failed LLM call cannot flicker.
-            report(pane_id, sequence, previous)
+            report(pane_id, sequence, previous, session_key=session_key)
             title = generate_title(payload, sys.argv[1])
             if title:
-                report(pane_id, sequence + 1, title)
+                report(pane_id, sequence + 1, title, session_key=session_key)
                 log_event("updated", pane_id=pane_id)
         else:
-            report(pane_id, sequence)
-            log_event("cleared", pane_id=pane_id)
+            # Legacy summaries have no owner token; adopt them on resume.
+            report(pane_id, sequence, previous, session_key=session_key)
+            log_event("preserved" if previous else "cleared", pane_id=pane_id)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         # A missing CLI, expired login, or unavailable server must not block work.
         log_event("failed", error=type(error).__name__, exit_code=getattr(error, "returncode", None))

@@ -32,7 +32,13 @@ Tools, customizations, persistent sessions, and recursive hooks are disabled
 for title generation. While a replacement is generated, the previous title stays
 visible. Failures preserve it and do not block work.
 
-Session boundaries clear the old title while keeping both blank rows.
+`SessionEnd` keeps the title, including during Codex daemon updates and idle
+cleanup. Resuming the same session and compaction also retain it. A new session,
+an explicit clear, or a fork clears the old title while keeping both blank rows.
+The `summary_session` metadata token records the backend and session ID, so
+resuming a different session in the same pane also clears an unrelated title.
+Prompt hooks check this token too, in case the initial session hook could not
+resolve its pane. Existing titles without this token are adopted on resume.
 Out-of-order completions are ignored via Herdr metadata sequences. Display
 tokens do not expire, so their rows stay allocated until the pane closes.
 Hook diagnostics are appended to `~/.cache/herdr/summary.log`; they contain

@@ -95,6 +95,17 @@ rows = [
   ["$summary_line2"],
 ]
 
+# Claude Code panes show the name peer sessions use (e.g. demo-app-1a).
+# Herdr shrinks every token in an overflowing row, so it gets a row of its own.
+# Custom tokens default to dim overlay0; match the workspace name's emphasis
+# with catppuccin's subtext0, since token colors accept only hex values.
+[ui.sidebar.agents.rows_by_agent]
+claude = [
+  ["state_icon", { token = "$peer_name", fg = "#a6adc8", bold = true }],
+  ["$summary_line1"],
+  ["$summary_line2"],
+]
+
 [ui.toast]
 delivery = "terminal"
 delay_seconds = 1

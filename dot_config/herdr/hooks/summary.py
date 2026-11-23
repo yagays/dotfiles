@@ -15,6 +15,9 @@ import unicodedata
 
 SOURCE = "dotfiles:summary"
 SESSION_TOKEN = "summary_session"
+# A separate source keeps peer-name sequences independent of summary updates.
+PEER_SOURCE = "dotfiles:peer"
+PEER_TOKEN = "peer_name"
 # Herdr trims whitespace and drops empty rows. Braille blank is a blank glyph
 # that survives normalization, keeping both configured summary rows visible.
 BLANK_LINE = "\u2800"
@@ -131,8 +134,12 @@ def request_history(payload, backend):
     return {"initial_request": initial, "recent_requests": list(reversed(selected))}
 
 
+def strip_controls(text):
+    return "".join(c for c in text if not unicodedata.category(c).startswith("C") or c == "\n")
+
+
 def normalize_title(text):
-    text = "".join(c for c in text if not unicodedata.category(c).startswith("C") or c == "\n")
+    text = strip_controls(text)
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     if not lines:
         return ""
@@ -197,6 +204,64 @@ def codex_named_panes(payload, agents):
     return set()
 
 
+def ancestor_pids():
+    """Return this process and its ancestors, nearest first."""
+    processes = subprocess.run(
+        ["ps", "-axo", "pid=,ppid="], capture_output=True, text=True,
+        timeout=2, check=True,
+    )
+    parents = {}
+    for line in processes.stdout.splitlines():
+        fields = line.split()
+        if len(fields) == 2:
+            parents[int(fields[0])] = int(fields[1])
+    chain = []
+    pid = os.getpid()
+    while pid and pid not in chain:
+        chain.append(pid)
+        pid = parents.get(pid, 0)
+    return chain
+
+
+def claude_peer_name():
+    """Return the name other local Claude Code sessions use for this one."""
+    registry = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "sessions"
+    # Claude Code registers each process as <pid>.json; the nearest one hosts this hook.
+    for pid in ancestor_pids():
+        try:
+            text = (registry / f"{pid}.json").read_text()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return None
+        try:
+            entry = json.loads(text)
+        except ValueError:
+            return None  # Possibly mid-write; never borrow an outer session's name.
+        name = entry.get("name") if isinstance(entry, dict) else None
+        name = " ".join(strip_controls(name).split()) if isinstance(name, str) else ""
+        return name or None
+    return None
+
+
+def report_peer_name(pane_id, name):
+    command = [
+        os.environ.get("HERDR_BIN_PATH") or "herdr", "pane", "report-metadata", pane_id,
+        "--source", PEER_SOURCE, "--seq", str(time.time_ns()),
+        # Fall back to the agent label so the first row never goes blank.
+        "--token", PEER_TOKEN + "=" + (name or "claude"),
+    ]
+    subprocess.run(command, capture_output=True, timeout=2, check=True)
+
+
+def update_peer_name(pane_id):
+    try:
+        report_peer_name(pane_id, claude_peer_name())
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        # The summary must still update when the peer registry is unavailable.
+        log_event("peer_failed", error=type(error).__name__, exit_code=getattr(error, "returncode", None))
+
+
 def resolve_pane_id(payload, backend):
     pane_id = os.environ["HERDR_PANE_ID"]
     try:
@@ -208,20 +273,7 @@ def resolve_pane_id(payload, backend):
         # Resumed Codex hooks can inherit an old ID from their shell snapshot.
         if json.loads(error.stderr).get("error", {}).get("code") != "pane_not_found":
             raise
-    processes = subprocess.run(
-        ["ps", "-axo", "pid=,ppid="], capture_output=True, text=True,
-        timeout=2, check=True,
-    )
-    parents = {}
-    for line in processes.stdout.splitlines():
-        fields = line.split()
-        if len(fields) == 2:
-            parents[int(fields[0])] = int(fields[1])
-    ancestors = set()
-    pid = os.getpid()
-    while pid and pid not in ancestors:
-        ancestors.add(pid)
-        pid = parents.get(pid, 0)
+    ancestors = set(ancestor_pids())
     by_process, by_session = [], []
     agents = herdr_json("agent", "list").get("agents", [])
     for agent in agents:
@@ -323,6 +375,10 @@ def main():
         if event == "UserPromptSubmit" and not (isinstance(payload.get("prompt"), str) and payload["prompt"].strip()):
             return 0
         pane_id = resolve_pane_id(payload, sys.argv[1])
+        if sys.argv[1] == "claude":
+            # The name belongs to the process, so a resumed session in the same
+            # pane may have a new one even when its summary is preserved below.
+            update_peer_name(pane_id)
         sequence = time.time_ns()
         pane = herdr_json("pane", "get", pane_id)["pane"]
         tokens = pane.get("tokens", {})

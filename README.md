@@ -53,6 +53,19 @@ up to about four seconds for an initial native title; ambiguous matches are
 never used. This fallback depends on Codex's local schema and title format;
 if either changes, it skips the update rather than choosing another pane.
 
+Claude Code panes show their peer session name (for example `demo-app-1a`),
+the name other local Claude Code sessions use when they mention or message it,
+in place of the `claude` agent label. The `SessionStart` and `UserPromptSubmit`
+hooks read it from the nearest ancestor process's
+`~/.claude/sessions/<pid>.json` (honoring `CLAUDE_CONFIG_DIR`) and report it as
+the `peer_name` token under its own metadata source, so it never races summary
+updates. It refreshes even when a resumed session keeps its title, because the
+name belongs to the process. A `/rename` appears after the next prompt. If the
+name is unavailable, the row shows `claude`. Herdr shrinks every token in an
+overflowing row evenly, so `rows_by_agent.claude` gives the name a row of its
+own instead of sharing it with the workspace and tab. Names up to the summary
+row width fit untruncated. Codex has no peer name and keeps the default rows.
+
 Apply the integration with:
 
 ```sh

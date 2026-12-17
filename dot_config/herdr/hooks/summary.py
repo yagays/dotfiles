@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Report a short Japanese task title from Claude Code / Codex prompt hooks."""
 
+from collections import deque
 from contextlib import closing
 import json
 import os
@@ -24,6 +25,10 @@ BLANK_LINE = "\u2800"
 LINE_WIDTH = 20
 MAX_INPUT = 2000
 TIMEOUT = 45
+CODEX_CONTEXT_PREFIXES = (
+    "# AGENTS.md instructions", "<environment_context>", "<system-reminder>",
+    "<subagent_notification>", "<local-command-stdout>",
+)
 INSTRUCTION = (
     "入力はコーディングエージェントへの依頼の履歴です。"
     "initial_requestは最初の依頼、recent_requestsは直近の依頼です。"
@@ -51,6 +56,12 @@ def log_event(status, **fields):
         pass
 
 
+def text_blocks(blocks, kind):
+    for block in blocks:
+        if isinstance(block, dict) and block.get("type") == kind and isinstance(block.get("text"), str):
+            yield block["text"]
+
+
 def human_request(line, backend):
     try:
         entry = json.loads(line)
@@ -61,24 +72,19 @@ def human_request(line, backend):
     text = None
     if backend == "codex":
         event = entry.get("payload")
-        if isinstance(event, dict):
-            if entry.get("type") == "event_msg" and event.get("type") == "user_message":
-                text = event.get("message")
-            elif entry.get("type") == "response_item" and event.get("type") == "message" and event.get("role") == "user":
-                # Some Codex transcripts contain wire messages without separate
-                # user_message events. Exclude injected setup/context blocks.
-                blocks = event.get("content", [])
-                if isinstance(blocks, list):
-                    text = " ".join(
-                        block["text"] for block in blocks
-                        if isinstance(block, dict) and block.get("type") == "input_text"
-                        and isinstance(block.get("text"), str)
-                        and not block["text"].lstrip().startswith((
-                            "# AGENTS.md instructions", "<environment_context>",
-                            "<system-reminder>", "<subagent_notification>",
-                            "<local-command-stdout>",
-                        ))
-                    )
+        if not isinstance(event, dict):
+            return None
+        if entry.get("type") == "event_msg" and event.get("type") == "user_message":
+            text = event.get("message")
+        elif (entry.get("type") == "response_item" and event.get("type") == "message"
+              and event.get("role") == "user"):
+            # Some transcripts only have wire messages, including injected context.
+            blocks = event.get("content")
+            if isinstance(blocks, list):
+                text = " ".join(
+                    part for part in text_blocks(blocks, "input_text")
+                    if not part.lstrip().startswith(CODEX_CONTEXT_PREFIXES)
+                )
     elif backend == "claude" and entry.get("type") == "user":
         if any(entry.get(key) for key in ("isMeta", "isSidechain", "toolUseResult", "sourceToolUseID")):
             return None
@@ -87,17 +93,16 @@ def human_request(line, backend):
             return None
         text = message.get("content")
         if isinstance(text, list):
-            text = " ".join(
-                item["text"] for item in text
-                if isinstance(item, dict) and item.get("type") == "text"
-                and isinstance(item.get("text"), str)
-            )
-    return text.strip() if isinstance(text, str) and text.strip() else None
+            text = " ".join(text_blocks(text, "text"))
+    if isinstance(text, str):
+        return text.strip() or None
+    return None
 
 
 def request_history(payload, backend):
     """Anchor the task in its opening request, with bounded recent context."""
-    requests, opening = [], None
+    requests = deque(maxlen=3)
+    opening = None
     path = payload.get("transcript_path")
     if path:
         try:
@@ -122,7 +127,7 @@ def request_history(payload, backend):
         requests.append(current)
     opening = opening or current
     # Keep the opening once, reserving at least half the budget for newer work.
-    recent = [text for text in requests[-3:] if text != opening]
+    recent = [text for text in requests if text != opening]
     initial = opening[:MAX_INPUT // 2 if recent else MAX_INPUT]
     remaining = MAX_INPUT - len(initial)
     selected = []
@@ -163,12 +168,26 @@ def split_title(title):
     return (lines + ["", ""])[:2]
 
 
-def herdr_json(*arguments):
-    result = subprocess.run(
+def run_herdr(*arguments, text=False):
+    return subprocess.run(
         [os.environ.get("HERDR_BIN_PATH") or "herdr", *arguments],
-        capture_output=True, text=True, timeout=2, check=True,
+        capture_output=True, text=text, timeout=2, check=True,
     )
+
+
+def herdr_json(*arguments):
+    result = run_herdr(*arguments, text=True)
     return json.loads(result.stdout)["result"]
+
+
+def report_metadata(pane_id, source, sequence, tokens):
+    arguments = ["pane", "report-metadata", pane_id, "--source", source, "--seq", str(sequence)]
+    for name, value in tokens.items():
+        if value:
+            arguments.extend(["--token", name + "=" + value])
+        else:
+            arguments.extend(["--clear-token", name])
+    run_herdr(*arguments)
 
 
 def codex_named_panes(payload, agents):
@@ -245,13 +264,8 @@ def claude_peer_name():
 
 
 def report_peer_name(pane_id, name):
-    command = [
-        os.environ.get("HERDR_BIN_PATH") or "herdr", "pane", "report-metadata", pane_id,
-        "--source", PEER_SOURCE, "--seq", str(time.time_ns()),
-        # Fall back to the agent label so the first row never goes blank.
-        "--token", PEER_TOKEN + "=" + (name or "claude"),
-    ]
-    subprocess.run(command, capture_output=True, timeout=2, check=True)
+    # Fall back to the agent label so the first row never goes blank.
+    report_metadata(pane_id, PEER_SOURCE, time.time_ns(), {PEER_TOKEN: name or "claude"})
 
 
 def update_peer_name(pane_id):
@@ -330,87 +344,83 @@ def generate_title(payload, backend):
 
 
 def report(pane_id, sequence, title=None, session_key=None):
-    command = [
-        os.environ.get("HERDR_BIN_PATH") or "herdr", "pane", "report-metadata", pane_id,
-        "--source", SOURCE, "--seq", str(sequence),
-    ]
     first, second = split_title(title or "")
+    report_metadata(pane_id, SOURCE, sequence, {
+        "summary": title,
+        SESSION_TOKEN: session_key,
+        # Keep the row tokens until the pane closes; expiry would collapse the rows.
+        "summary_line1": first or BLANK_LINE,
+        "summary_line2": second or BLANK_LINE,
+    })
+
+
+def update_summary(payload, backend):
+    pane_id = resolve_pane_id(payload, backend)
+    if backend == "claude":
+        # A resumed session may have a new process name but the same summary.
+        update_peer_name(pane_id)
+
+    sequence = time.time_ns()
+    pane = herdr_json("pane", "get", pane_id)["pane"]
+    tokens = pane.get("tokens", {})
+    session_id = payload.get("session_id")
+    session_key = f"{backend}:{session_id}" if session_id else None
+    owner = tokens.get(SESSION_TOKEN)
+    changed_session = bool(session_key and owner and session_key != owner)
+    event = payload["hook_event_name"]
+    if event == "SessionStart":
+        source = payload.get("source")
+        if session_key and session_key == owner and source != "clear":
+            # Do not advance the sequence past an in-flight prompt summary.
+            log_event("preserved", pane_id=pane_id)
+            return
+        if source == "compact":
+            changed_session = False  # Compaction continues the same task.
+        elif source in ("clear", "startup", "fork"):
+            changed_session = True
+
+    # Adopt an unowned title on resume. For prompts, reserve this sequence
+    # before generating a replacement so older completions cannot win.
+    previous = None if changed_session else tokens.get("summary")
+    report(pane_id, sequence, previous, session_key=session_key)
+    if event == "SessionStart":
+        log_event("preserved" if previous else "cleared", pane_id=pane_id)
+        return
+
+    title = generate_title(payload, backend)
     if title:
-        command += ["--token", "summary=" + title]
-    else:
-        command += ["--clear-token", "summary"]
-    if session_key:
-        command += ["--token", SESSION_TOKEN + "=" + session_key]
-    else:
-        command += ["--clear-token", SESSION_TOKEN]
-    # Keep the row tokens until the pane closes; expiry would collapse the rows.
-    command += [
-        "--token", "summary_line1=" + (first or BLANK_LINE),
-        "--token", "summary_line2=" + (second or BLANK_LINE),
-    ]
-    subprocess.run(command, capture_output=True, timeout=2, check=True)
+        report(pane_id, sequence + 1, title, session_key=session_key)
+        log_event("updated", pane_id=pane_id)
 
 
 def main():
-    log_event("started", pane_id=os.environ.get("HERDR_PANE_ID"), in_herdr=os.environ.get("HERDR_ENV") == "1")
-    if os.environ.get("HERDR_ENV") != "1" or not os.environ.get("HERDR_PANE_ID") or not os.environ.get("HERDR_SOCKET_PATH"):
+    in_herdr = os.environ.get("HERDR_ENV") == "1"
+    pane_id = os.environ.get("HERDR_PANE_ID")
+    log_event("started", pane_id=pane_id, in_herdr=in_herdr)
+    if not in_herdr or not pane_id or not os.environ.get("HERDR_SOCKET_PATH"):
         log_event("skipped", reason="missing_herdr_context")
         return 0
     if len(sys.argv) != 2 or sys.argv[1] not in ("codex", "claude"):
         return 0
     try:
         payload = json.load(sys.stdin)
-        if isinstance(payload, dict):
-            log_event("received", event=payload.get("hook_event_name"), subagent=bool(payload.get("agent_id")))
-        if not isinstance(payload, dict) or payload.get("agent_id"):
+        if not isinstance(payload, dict):
             return 0
         event = payload.get("hook_event_name")
-        if event not in ("SessionStart", "UserPromptSubmit", "SessionEnd"):
+        subagent = bool(payload.get("agent_id"))
+        log_event("received", event=event, subagent=subagent)
+        if subagent or event not in ("SessionStart", "UserPromptSubmit", "SessionEnd"):
             return 0
         # Daemon updates and idle cleanup can end a session while its pane
         # remains open. Even a late SessionEnd must not clear another session.
         if event == "SessionEnd":
             log_event("preserved", reason="session_end")
             return 0
-        if event == "UserPromptSubmit" and not (isinstance(payload.get("prompt"), str) and payload["prompt"].strip()):
-            return 0
-        pane_id = resolve_pane_id(payload, sys.argv[1])
-        if sys.argv[1] == "claude":
-            # The name belongs to the process, so a resumed session in the same
-            # pane may have a new one even when its summary is preserved below.
-            update_peer_name(pane_id)
-        sequence = time.time_ns()
-        pane = herdr_json("pane", "get", pane_id)["pane"]
-        tokens = pane.get("tokens", {})
-        previous = tokens.get("summary")
-        session_id = payload.get("session_id")
-        session_key = f"{sys.argv[1]}:{session_id}" if session_id else None
-        owner = tokens.get(SESSION_TOKEN)
-        changed_session = bool(session_key and owner and session_key != owner)
-        if event == "SessionStart":
-            source = payload.get("source")
-            if source == "compact":
-                changed_session = False  # Compaction continues the same task.
-            elif source == "clear" or (source in ("startup", "fork") and not (session_key and session_key == owner)):
-                changed_session = True
-            if not changed_session and session_key and session_key == owner:
-                # Do not advance the sequence past an in-flight prompt summary.
-                log_event("preserved", pane_id=pane_id)
-                return 0
-        if changed_session:
-            previous = None
         if event == "UserPromptSubmit":
-            # Reserve this sequence while retaining the previous title. Older
-            # completions cannot win, and a slow or failed LLM call cannot flicker.
-            report(pane_id, sequence, previous, session_key=session_key)
-            title = generate_title(payload, sys.argv[1])
-            if title:
-                report(pane_id, sequence + 1, title, session_key=session_key)
-                log_event("updated", pane_id=pane_id)
-        else:
-            # Legacy summaries have no owner token; adopt them on resume.
-            report(pane_id, sequence, previous, session_key=session_key)
-            log_event("preserved" if previous else "cleared", pane_id=pane_id)
+            prompt = payload.get("prompt")
+            if not isinstance(prompt, str) or not prompt.strip():
+                return 0
+        update_summary(payload, sys.argv[1])
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         # A missing CLI, expired login, or unavailable server must not block work.
         log_event("failed", error=type(error).__name__, exit_code=getattr(error, "returncode", None))

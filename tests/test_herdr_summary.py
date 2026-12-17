@@ -17,6 +17,10 @@ summary = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(summary)
 
 
+def reported_tokens(command):
+    return dict(command[i + 1].split("=", 1) for i, arg in enumerate(command) if arg == "--token")
+
+
 class SummaryTests(unittest.TestCase):
     def invoke(self, payload, backend="codex", environment=None, tokens=None, patch_peer=True):
         env = {
@@ -26,8 +30,16 @@ class SummaryTests(unittest.TestCase):
         if environment is not None:
             env = environment
         # Keep tests away from the real Herdr CLI and Claude session registry.
-        peer_patch = patch.object(summary, "update_peer_name") if patch_peer else contextlib.nullcontext()
-        with patch.dict(os.environ, env, clear=True), patch.object(sys, "argv", [str(SCRIPT), backend]), patch.object(sys, "stdin", io.StringIO(json.dumps(payload))), patch.object(summary, "log_event"), patch.object(summary, "resolve_pane_id", return_value=env.get("HERDR_PANE_ID")), patch.object(summary, "herdr_json", return_value={"pane": {"tokens": tokens or {}}}), peer_patch:
+        pane = {"tokens": tokens or {}}
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(patch.dict(os.environ, env, clear=True))
+            stack.enter_context(patch.object(sys, "argv", [str(SCRIPT), backend]))
+            stack.enter_context(patch.object(sys, "stdin", io.StringIO(json.dumps(payload))))
+            stack.enter_context(patch.object(summary, "log_event"))
+            stack.enter_context(patch.object(summary, "resolve_pane_id", return_value=env.get("HERDR_PANE_ID")))
+            stack.enter_context(patch.object(summary, "herdr_json", return_value={"pane": pane}))
+            if patch_peer:
+                stack.enter_context(patch.object(summary, "update_peer_name"))
             return summary.main()
 
     def write_registry(self, directory, entries):
@@ -69,8 +81,7 @@ class SummaryTests(unittest.TestCase):
             command = run.call_args.args[0]
             self.assertEqual(command[command.index("--source") + 1], summary.PEER_SOURCE)
             self.assertNotEqual(summary.PEER_SOURCE, summary.SOURCE)
-            tokens = dict(command[i + 1].split("=", 1) for i, arg in enumerate(command) if arg == "--token")
-            self.assertEqual(tokens, {summary.PEER_TOKEN: expected})
+            self.assertEqual(reported_tokens(command), {summary.PEER_TOKEN: expected})
             self.assertNotIn("--ttl-ms", command)
 
     def test_claude_hooks_refresh_the_peer_name_even_when_the_summary_is_preserved(self):
@@ -130,11 +141,22 @@ class SummaryTests(unittest.TestCase):
             with self.subTest(title=title), patch.object(subprocess, "run") as run:
                 summary.report("w1:p2", 123, title)
                 command = run.call_args.args[0]
-                tokens = dict(command[i + 1].split("=", 1) for i, arg in enumerate(command) if arg == "--token")
+                tokens = reported_tokens(command)
                 self.assertEqual(tokens["summary_line1"], title or summary.BLANK_LINE)
                 self.assertEqual(tokens["summary_line2"], summary.BLANK_LINE)
                 self.assertTrue(tokens["summary_line2"].strip())
                 self.assertNotIn("--ttl-ms", command)
+
+    def test_empty_summary_clears_the_title_and_owner_but_keeps_both_rows(self):
+        with patch.dict(os.environ, {"HERDR_BIN_PATH": "/test/herdr"}), patch.object(subprocess, "run") as run:
+            summary.report("w1:p2", 123)
+        self.assertEqual(run.call_args.args[0], [
+            "/test/herdr", "pane", "report-metadata", "w1:p2",
+            "--source", summary.SOURCE, "--seq", "123",
+            "--clear-token", "summary", "--clear-token", summary.SESSION_TOKEN,
+            "--token", "summary_line1=" + summary.BLANK_LINE,
+            "--token", "summary_line2=" + summary.BLANK_LINE,
+        ])
 
     def test_no_work_outside_herdr_or_for_subagents(self):
         with patch.object(summary, "report") as report, patch.object(summary, "generate_title") as generate:
@@ -225,7 +247,7 @@ class SummaryTests(unittest.TestCase):
             with self.subTest(title=title), patch.object(subprocess, "run") as run:
                 summary.report("w1:p2", 123, title, session_key="codex:session-1")
             command = run.call_args.args[0]
-            tokens = dict(command[i + 1].split("=", 1) for i, arg in enumerate(command) if arg == "--token")
+            tokens = reported_tokens(command)
             self.assertEqual(tokens[summary.SESSION_TOKEN], "codex:session-1")
             self.assertEqual(tokens["summary_line1"], title or summary.BLANK_LINE)
             self.assertEqual(tokens["summary_line2"], summary.BLANK_LINE)

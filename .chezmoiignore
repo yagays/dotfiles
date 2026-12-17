@@ -1,5 +1,6 @@
 # リポジトリ専用ファイル（ホームディレクトリに展開しない）
 README.md
+docs/
 tests/
 
 # Claude Code - ローカル専用ファイル

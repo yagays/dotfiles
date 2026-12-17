@@ -1,7 +1,6 @@
 # Misc
 umask 022
 limit coredumpsize 0
-# stty erase '^h'
 stty kill '^g'
 stty stop 'undef'
 

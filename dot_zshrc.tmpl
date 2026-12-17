@@ -1,0 +1,9 @@
+# Load zsh config files
+{{- range $name := list
+    "exports" "directory" "history" "prompt" "misc" "abbreviation"
+    "zinit" "completions" "aliases" "functions" "claude" "mise" }}
+[ -f "$HOME/.zsh/{{ $name }}.zsh" ] && source "$HOME/.zsh/{{ $name }}.zsh"
+{{- end }}
+
+# Load local machine-specific settings (not managed by chezmoi)
+[ -f "$HOME/.zshrc.local" ] && source "$HOME/.zshrc.local"

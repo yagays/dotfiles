@@ -8,12 +8,9 @@
 ;; cl
 (require 'cl)
 
-;; バックアップファイルを作らない
+;; バックアップと自動保存を無効化
 (setq backup-inhibited t)
-
-;;; *.~ とかのバックアップファイルを作らない
 (setq make-backup-files nil)
-;;; .#* とかのバックアップファイルを作らない
 (setq auto-save-default nil)
 
 ;; C-hでbackspace
@@ -21,10 +18,6 @@
 
 ;; BS で選択範囲を消す
 (delete-selection-mode 1)
-
-;; シフト + 矢印で範囲選択
-;; (setq pc-select-selection-keys-only t)
-;; (pc-selection-mode 1)
 
 ;;文字を右端で折り返す
 (setq truncate-lines nil)

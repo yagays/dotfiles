@@ -40,7 +40,8 @@ export GOPATH="$HOME/.go"
 # Bun
 export BUN_INSTALL="$HOME/.bun"
 
-# Antigravity (Gemini API key)
+# Antigravity CLI
+export AGY_ADC_AUTH=true
 [ -f ~/.config/agy.env ] && export GEMINI_API_KEY="$(cat ~/.config/agy.env)"
 
 # Editor

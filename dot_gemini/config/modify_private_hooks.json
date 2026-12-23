@@ -1,0 +1,18 @@
+{{- /* chezmoi:modify-template */ -}}
+{{- $config := mustFromJson (.chezmoi.stdin | default "{}") -}}
+{{- $summary := get $config "herdr-summary" | default dict -}}
+{{- $command := printf "python3 \"%s/.config/herdr/hooks/summary.py\" agy" .chezmoi.homeDir -}}
+{{- range $event := list "SessionStart" "PreInvocation" -}}
+{{- $handlers := get $summary $event | default list -}}
+{{- $found := false -}}
+{{- range $handler := $handlers -}}
+{{- if eq (get $handler "command") $command -}}
+{{- $found = true -}}
+{{- end -}}
+{{- end -}}
+{{- if not $found -}}
+{{- $handler := dict "type" "command" "command" $command "timeout" 5 -}}
+{{- $summary = setValueAtPath $event (append $handlers $handler) $summary -}}
+{{- end -}}
+{{- end -}}
+{{- setValueAtPath "herdr-summary" $summary $config | toPrettyJson -}}

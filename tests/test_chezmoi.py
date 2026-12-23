@@ -88,3 +88,26 @@ class ChezmoiTests(unittest.TestCase):
         second = self.render()
         for path in paths:
             self.assertEqual(first[path], second[path])
+
+    def test_agy_uses_named_flat_handlers_and_preserves_local_hooks(self):
+        path = ".gemini/config/hooks.json"
+        target = self.home / path
+        target.parent.mkdir(parents=True)
+        existing = {"command": "local-command"}
+        local = {"Stop": [existing]}
+        target.write_text(json.dumps({
+            "local-hook": local,
+            "herdr-summary": {"enabled": False, "SessionStart": [existing]},
+        }))
+        first = self.render()[path]["contents"]
+        hooks = json.loads(first)
+        self.assertEqual(hooks["local-hook"], local)
+        handler = {
+            "type": "command", "timeout": 5,
+            "command": f'python3 "{self.home}/.config/herdr/hooks/summary.py" agy',
+        }
+        self.assertEqual(hooks["herdr-summary"], {
+            "enabled": False, "SessionStart": [existing, handler], "PreInvocation": [handler],
+        })
+        target.write_text(first)
+        self.assertEqual(self.render("linux")[path]["contents"], first)

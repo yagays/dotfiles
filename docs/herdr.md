@@ -2,7 +2,7 @@
 
 [README](../README.md) · [Claude Code と Codex の設定](agents.md)
 
-Herdr の Agent サイドバーに、Claude Code と Codex のセッションごとの作業名を日本語で表示します。
+Herdr の Agents サイドバーに、Claude Code、Codex、Antigravity CLI（`agy`）のセッションごとの作業名を日本語で表示します。
 最初の依頼を軸に、確認やコミットを頼んだ後も作業の目的が分かる名前を保ちます。
 別の作業に明確に切り替わったときは新しい目的を優先します。タブ名は変更しません。
 
@@ -10,14 +10,34 @@ Herdr の Agent サイドバーに、Claude Code と Codex のセッションご
 
 Herdr、Python 3、ログイン済みの Codex CLI が必要です。
 [summary.py](../dot_config/herdr/hooks/summary.py) は Python の標準ライブラリだけを使います。
-Claude Code からの要約にも Codex の認証を使うため、要約用の API キーは不要です。
+Claude Code と `agy` の要約にも Codex の認証を使うため、要約用の API キーは不要です。
 
 ```sh
-chezmoi apply ~/.config/herdr ~/.codex/hooks.json ~/.claude/settings.json
+chezmoi apply ~/.config/herdr ~/.codex/hooks.json ~/.claude/settings.json ~/.gemini/config/hooks.json
 ```
 
 適用後にエージェントのセッションを再起動し、Codex では `/hooks` で追加されたフックを確認して信頼します。
 既存のフックは維持されます。[設定ファイルごとの適用範囲](agents.md)も参照してください。
+
+### Antigravity CLI（`agy`）
+
+サブエージェントの判別に `rootConversationId` を使うため、`agy` 1.5.22 以降が必要です。
+Herdr の表示設定が適用済みなら、次の2ファイルだけで追加できます。
+
+```sh
+chezmoi apply ~/.config/herdr/hooks/summary.py ~/.gemini/config/hooks.json
+agy -p '/hooks'
+```
+
+[`~/.gemini/config/hooks.json`](../dot_gemini/config/modify_private_hooks.json) に
+[`agy` のフック](https://antigravity.google/docs/hooks/) を `herdr-summary` という名前で登録します。
+`/hooks` で `SessionStart` と `PreInvocation` が有効なことを確認できます。
+同じコマンドは重複登録せず、既存の `enabled: false` も維持します。
+
+`PreInvocation` はツールの実行後にも発生するため、各ターンの初回（`invocationNum` が 0）だけを
+下表の `UserPromptSubmit` として扱います。`rootConversationId` が異なるサブエージェントは除外します。
+今回の依頼は `lastUserInput` から、履歴は `transcript.jsonl` の明示的なユーザー入力の
+`<USER_REQUEST>` 内から取得します。要約はバックグラウンドで生成します。
 
 ## 要約に使う情報と利用量
 
@@ -54,10 +74,12 @@ Claude Code では、先頭行に他のローカルセッションから呼び�
 ## 表示されないとき
 
 1. Herdr 内で起動したセッションか、Codex のフックが信頼済みか、Codex にログインしているかを確認します。
-2. `~/.cache/herdr/summary.log` を確認します。イベント、ペイン ID、処理結果などを記録し、依頼本文や認証情報は記録しません。
+2. `~/.cache/herdr/summary.log` を確認します。エージェントの種類、イベント、ペイン ID、処理結果などを記録し、依頼本文や認証情報は記録しません。
 3. 再開後に更新されない場合は、対象のペインを一意に特定できているかを確認します。
 
-ペイン ID が古い場合は、祖先プロセスや起動引数のセッション ID から対象を探します。
+Codex と `agy` では、共有サーバーが別のペイン ID を引き継いでいる場合に備え、
+祖先プロセスや起動引数のセッション ID から対象を探します。
+`agy` の共有サーバーでペインを判別できない場合は、`agy --no-server` で起動してください。
 共有デーモン経由の Codex では、対象セッションの名前と作業ディレクトリを
 `$CODEX_HOME/state_*.sqlite`（既定は `~/.codex/` 配下）から読み取り専用で取得し、端末タイトルとディレクトリを照合します。
 送信時のフックは最初のタイトルを約4秒まで待ちます。DB の形式変更などで候補を絞れない場合は、

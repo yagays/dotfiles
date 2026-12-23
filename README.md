@@ -61,6 +61,7 @@ chezmoi apply ~/.zsh/aliases.zsh
 | Git・Tig | [dot_gitconfig.tmpl](dot_gitconfig.tmpl)・[ignore](dot_config/git/ignore)・[dot_tigrc](dot_tigrc) | `~/.gitconfig`・`~/.config/git/ignore`・`~/.tigrc` |
 | tmux・Emacs | [dot_tmux.conf](dot_tmux.conf)・[dot_emacs](dot_emacs) | `~/.tmux.conf`・`~/.emacs` |
 | Claude Code・Codex | [dot_claude/](dot_claude/)・[dot_codex/](dot_codex/)・[共通テンプレート](.chezmoitemplates/) | `~/.claude/`・`~/.codex/` |
+| Antigravity CLI (`agy`) | [Herdr のフック](dot_gemini/config/modify_private_hooks.json) | `~/.gemini/config/hooks.json` |
 | Herdr | [dot_config/herdr/](dot_config/herdr/) | `~/.config/herdr/` |
 | Karabiner からの cmux 切り替え（macOS） | [cmux-toggle.sh](dot_config/karabiner/scripts/cmux-toggle.sh) | `~/.config/karabiner/scripts/cmux-toggle.sh` |
 

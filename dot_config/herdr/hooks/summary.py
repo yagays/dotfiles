@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Report a short Japanese task title from Claude Code / Codex prompt hooks."""
+"""Report a short Japanese task title from Claude Code, Codex and agy hooks."""
 
 from collections import deque
 from contextlib import closing
@@ -62,6 +62,24 @@ def text_blocks(blocks, kind):
             yield block["text"]
 
 
+def agy_payload(data):
+    """Translate native Antigravity hooks, once per top-level turn."""
+    conversation = data.get("conversationId")
+    if not isinstance(conversation, str) or not conversation or data.get("rootConversationId") != conversation:
+        return None
+    event = data.get("hookEventName")
+    if event == "SessionStart":
+        return {"hook_event_name": event, "session_id": conversation, "source": "startup"}
+    if event != "PreInvocation" or data.get("invocationNum") != 0:
+        return None
+    return {
+        "hook_event_name": "UserPromptSubmit",
+        "session_id": conversation,
+        "transcript_path": data.get("transcriptPath"),
+        "prompt": data.get("lastUserInput"),
+    }
+
+
 def human_request(line, backend):
     try:
         entry = json.loads(line)
@@ -94,6 +112,13 @@ def human_request(line, backend):
         text = message.get("content")
         if isinstance(text, list):
             text = " ".join(text_blocks(text, "text"))
+    elif backend == "agy" and entry.get("type") == "USER_INPUT" and entry.get("source") == "USER_EXPLICIT":
+        # agy appends workspace metadata and settings after the request.
+        content = entry.get("content")
+        if isinstance(content, str) and content.startswith("<USER_REQUEST>"):
+            request, end, _ = content[len("<USER_REQUEST>"):].partition("</USER_REQUEST>")
+            if end:
+                text = request
     if isinstance(text, str):
         return text.strip() or None
     return None
@@ -280,14 +305,15 @@ def resolve_pane_id(payload, backend):
     pane_id = os.environ["HERDR_PANE_ID"]
     try:
         herdr_json("pane", "get", pane_id)
-        # A shared Codex daemon may inherit another still-live pane's ID too.
-        if backend != "codex":
+        # A shared Codex or agy server may inherit another still-live pane's ID.
+        if backend == "claude":
             return pane_id
     except subprocess.CalledProcessError as error:
         # Resumed Codex hooks can inherit an old ID from their shell snapshot.
         if json.loads(error.stderr).get("error", {}).get("code") != "pane_not_found":
             raise
     ancestors = set(ancestor_pids())
+    session = payload.get("session_id")
     by_process, by_session = [], []
     agents = herdr_json("agent", "list").get("agents", [])
     for agent in agents:
@@ -298,7 +324,8 @@ def resolve_pane_id(payload, backend):
         for process in info.get("foreground_processes", []):
             if process.get("pid") in ancestors:
                 by_process.append(candidate)
-            if payload.get("session_id") and payload["session_id"] in process.get("argv", []):
+            argv = process.get("argv", [])
+            if session and (session in argv or (backend == "agy" and f"--conversation={session}" in argv)):
                 by_session.append(candidate)
     matches = set(by_process or by_session)
     method = "process" if by_process else "session_argument"
@@ -354,6 +381,18 @@ def report(pane_id, sequence, title=None, session_key=None):
     })
 
 
+def detach_summary():
+    """Let a synchronous agy hook finish without waiting for codex exec."""
+    if os.fork():
+        return False
+    os.setsid()
+    # agy waits for EOF on its pipes even after the hook process exits.
+    with open(os.devnull, "r+b") as null:
+        for fd in (0, 1, 2):
+            os.dup2(null.fileno(), fd)
+    return True
+
+
 def update_summary(payload, backend):
     pane_id = resolve_pane_id(payload, backend)
     if backend == "claude":
@@ -387,6 +426,9 @@ def update_summary(payload, backend):
         log_event("preserved" if previous else "cleared", pane_id=pane_id)
         return
 
+    # Resolve the calling process and reserve the sequence before detaching.
+    if backend == "agy" and not detach_summary():
+        return
     title = generate_title(payload, backend)
     if title:
         report(pane_id, sequence + 1, title, session_key=session_key)
@@ -394,18 +436,25 @@ def update_summary(payload, backend):
 
 
 def main():
+    if len(sys.argv) != 2 or sys.argv[1] not in ("codex", "claude", "agy"):
+        return 0
+    backend = sys.argv[1]
+    if backend == "agy":
+        print("{}", flush=True)  # Acknowledge without changing the invocation.
     in_herdr = os.environ.get("HERDR_ENV") == "1"
     pane_id = os.environ.get("HERDR_PANE_ID")
-    log_event("started", pane_id=pane_id, in_herdr=in_herdr)
+    log_event("started", pane_id=pane_id, in_herdr=in_herdr, backend=backend)
     if not in_herdr or not pane_id or not os.environ.get("HERDR_SOCKET_PATH"):
         log_event("skipped", reason="missing_herdr_context")
-        return 0
-    if len(sys.argv) != 2 or sys.argv[1] not in ("codex", "claude"):
         return 0
     try:
         payload = json.load(sys.stdin)
         if not isinstance(payload, dict):
             return 0
+        if backend == "agy":
+            payload = agy_payload(payload)
+            if not payload:
+                return 0
         event = payload.get("hook_event_name")
         subagent = bool(payload.get("agent_id"))
         log_event("received", event=event, subagent=subagent)
@@ -420,7 +469,7 @@ def main():
             prompt = payload.get("prompt")
             if not isinstance(prompt, str) or not prompt.strip():
                 return 0
-        update_summary(payload, sys.argv[1])
+        update_summary(payload, backend)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         # A missing CLI, expired login, or unavailable server must not block work.
         log_event("failed", error=type(error).__name__, exit_code=getattr(error, "returncode", None))

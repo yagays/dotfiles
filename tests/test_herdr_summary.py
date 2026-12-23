@@ -119,6 +119,52 @@ class SummaryTests(unittest.TestCase):
         self.assertEqual(clear.args[0], "w1:p2")
         self.assertEqual(update.args, ("w1:p2", clear.args[1] + 1, "認証エラーの調査"))
 
+    def test_agy_updates_only_on_the_first_invocation_of_a_top_level_turn(self):
+        data = {
+            "hookEventName": "PreInvocation", "conversationId": "main",
+            "rootConversationId": "main", "invocationNum": 0,
+            "lastUserInput": "認証を調べて", "transcriptPath": "/session/transcript.jsonl",
+        }
+        events = [
+            data, dict(data, invocationNum=1), dict(data, conversationId="child"),
+            dict(data, lastUserInput=" "), dict(data, conversationId=None),
+            dict(data, hookEventName="Stop"), dict(data, rootConversationId=None),
+        ]
+        with contextlib.redirect_stdout(io.StringIO()) as output, \
+                patch.object(summary, "detach_summary", return_value=True) as detach, \
+                patch.object(summary, "generate_title", return_value="認証の調査") as generate, \
+                patch.object(summary, "report") as report:
+            for event in events:
+                self.assertEqual(self.invoke(event, backend="agy"), 0)
+            self.invoke(data, backend="agy", environment={})
+        self.assertEqual(output.getvalue().splitlines(), ["{}"] * (len(events) + 1))
+        detach.assert_called_once_with()
+        generate.assert_called_once_with({
+            "hook_event_name": "UserPromptSubmit", "session_id": "main",
+            "prompt": "認証を調べて", "transcript_path": "/session/transcript.jsonl",
+        }, "agy")
+        reserve, update = report.call_args_list
+        self.assertEqual(update.args, ("w1:p2", reserve.args[1] + 1, "認証の調査"))
+        self.assertEqual(update.kwargs["session_key"], "agy:main")
+
+    def test_agy_session_start_and_synchronous_hook_do_not_wait_for_generation(self):
+        data = {"hookEventName": "SessionStart", "conversationId": "one", "rootConversationId": "one", "lastUserInput": "調査"}
+        tokens = {"summary": "作業名", summary.SESSION_TOKEN: "agy:one"}
+        with contextlib.redirect_stdout(io.StringIO()), \
+                patch.object(summary, "detach_summary", return_value=False) as detach, \
+                patch.object(summary, "generate_title") as generate, patch.object(summary, "report") as report:
+            self.invoke(data, backend="agy", tokens=tokens)
+            self.invoke(dict(data, rootConversationId="parent"), backend="agy", tokens=tokens)
+            report.assert_not_called()
+            self.invoke(dict(data, conversationId="two", rootConversationId="two"), backend="agy", tokens=tokens)
+            self.assertIsNone(report.call_args.args[2])
+            self.assertEqual(report.call_args.kwargs["session_key"], "agy:two")
+            self.invoke(dict(data, hookEventName="PreInvocation", invocationNum=0), backend="agy", tokens=tokens)
+        self.assertEqual(report.call_count, 2)
+        self.assertEqual(report.call_args.args[2], "作業名")
+        detach.assert_called_once_with()
+        generate.assert_not_called()
+
     def test_previous_summary_stays_visible_until_replacement_is_ready(self):
         with patch.object(summary, "report") as report:
             def generate(*args):
@@ -271,6 +317,12 @@ class SummaryTests(unittest.TestCase):
 
     def test_history_excludes_tools_system_messages_and_subagents(self):
         cases = {
+            "agy": [
+                {"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\n認証の調査\n</USER_REQUEST>\n<ADDITIONAL_METADATA>private</ADDITIONAL_METADATA>"},
+                {"type": "USER_INPUT", "source": "SYSTEM", "content": "<USER_REQUEST>injected</USER_REQUEST>"},
+                {"type": "GENERIC", "source": "MODEL", "content": "<USER_REQUEST>tool result</USER_REQUEST>"},
+                {"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>truncated"},
+            ],
             "codex": [
                 {"type": "event_msg", "payload": {"type": "user_message", "message": "認証の調査"}},
                 {"type": "response_item", "payload": {"role": "user", "content": "system context"}},
@@ -401,6 +453,17 @@ class SummaryTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 summary.resolve_pane_id({}, "codex")
 
+    def test_agy_does_not_trust_a_shared_servers_inherited_pane(self):
+        replies = [
+            {"pane": {"pane_id": "wrong:p1"}},
+            {"agents": [{"agent": "agy", "pane_id": "wrong:p1"}, {"agent": "agy", "pane_id": "right:p2"}]},
+            {"process_info": {"foreground_processes": [{"pid": 10, "argv": ["agy"]}]}},
+            {"process_info": {"foreground_processes": [{"pid": 11, "argv": ["agy", "--conversation=task"]}]}},
+        ]
+        with patch.dict(os.environ, {"HERDR_PANE_ID": "wrong:p1"}), patch.object(summary, "log_event"), \
+                patch.object(summary, "ancestor_pids", return_value=[300]), patch.object(summary, "herdr_json", side_effect=replies):
+            self.assertEqual(summary.resolve_pane_id({"session_id": "task"}, "agy"), "right:p2")
+
     def test_new_codex_session_matches_its_native_name_in_the_same_directory(self):
         with tempfile.TemporaryDirectory() as directory:
             database = Path(directory) / "state_5.sqlite"
@@ -441,7 +504,7 @@ class SummaryTests(unittest.TestCase):
             self.assertEqual(summary.codex_named_panes({"session_id": "unknown-session"}, []), set())
 
     def test_generators_keep_auth_but_disable_recursive_hooks_and_tools(self):
-        for backend in ("codex", "claude"):
+        for backend in ("codex", "claude", "agy"):
             def run(command, **kwargs):
                 self.assertNotIn("HERDR_ENV", kwargs["env"])
                 self.assertNotIn("CLAUDECODE", kwargs["env"])
